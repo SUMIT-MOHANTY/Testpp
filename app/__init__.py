@@ -1,0 +1,605 @@
+"""Application package."""
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/config.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/config.py
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+
+# Database URL - default to SQLite for simplicity
+DATABASE_URL: str = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'app.db'}")
+
+# JWT settings
+JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", "super-secret-key")
+JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
+ACCESS_TOKEN_EXPIRE_MINUTES: int = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
+REFRESH_TOKEN_EXPIRE_DAYS: int = int(os.getenv("REFRESH_TOKEN_EXPIRE_DAYS", "7"))
+
+# External services (place‑holders)
+SENDGRID_API_KEY: str = os.getenv("SENDGRID_API_KEY", "")
+RECAPTCHA_SECRET: str = os.getenv("RECAPTCHA_SECRET", "")
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/models.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/models.py
+from sqlalchemy import Column, Integer, String, Boolean, Text, DateTime, func
+from sqlalchemy.ext.declarative import declarative_base
+
+Base = declarative_base()
+
+class User(Base):
+    __tablename__ = "users"
+    id = Column(Integer, primary_key=True, index=True)
+    username = Column(String, unique=True, index=True, nullable=False)
+    password = Column(String, nullable=False)  # plain for demo
+    is_admin = Column(Boolean, default=False, nullable=False)
+
+class Project(Base):
+    __tablename__ = "projects"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    slug = Column(String, unique=True, nullable=False, index=True)
+    description = Column(Text, nullable=False)
+    url = Column(String, nullable=True)
+    image_url = Column(String, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+class BlogPost(Base):
+    __tablename__ = "blog_posts"
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String, nullable=False)
+    slug = Column(String, unique=True, nullable=False, index=True)
+    content = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+class ContactSubmission(Base):
+    __tablename__ = "contact_submissions"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, nullable=False)
+    email = Column(String, nullable=False)
+    message = Column(Text, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/schemas.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/schemas.py
+from typing import List, Optional, Literal
+from pydantic import BaseModel, EmailStr, HttpUrl, Field
+
+# Auth
+class AuthLoginIn(BaseModel):
+    username: str
+    password: str
+
+class AuthLoginOut(BaseModel):
+    access_token: str
+    refresh_token: str
+    token_type: Literal["bearer"] = "bearer"
+
+class AuthRefreshIn(BaseModel):
+    refresh_token: str
+
+class AuthRefreshOut(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+
+# Projects
+class ProjectBase(BaseModel):
+    title: str
+    slug: str
+    description: str
+    url: Optional[HttpUrl] = None
+    image_url: Optional[HttpUrl] = None
+
+class ProjectCreateIn(ProjectBase):
+    pass
+
+class ProjectUpdateIn(BaseModel):
+    title: Optional[str] = None
+    slug: Optional[str] = None
+    description: Optional[str] = None
+    url: Optional[HttpUrl] = None
+    image_url: Optional[HttpUrl] = None
+
+class ProjectOut(ProjectBase):
+    id: int
+
+    class Config:
+        orm_mode = True
+
+class ProjectListOut(BaseModel):
+    projects: List[ProjectOut]
+
+# Blog
+class BlogPostBase(BaseModel):
+    title: str
+    slug: str
+    content: str
+
+class BlogPostCreateIn(BlogPostBase):
+    pass
+
+class BlogPostUpdateIn(BaseModel):
+    title: Optional[str] = None
+    slug: Optional[str] = None
+    content: Optional[str] = None
+
+class BlogPostOut(BlogPostBase):
+    id: int
+
+    class Config:
+        orm_mode = True
+
+class BlogPostListOut(BaseModel):
+    posts: List[BlogPostOut]
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/dependencies.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/dependencies.py
+from datetime import datetime, timedelta
+from typing import Optional
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordBearer
+from jose import JWTError, jwt
+
+from .config import JWT_SECRET_KEY, JWT_ALGORITHM
+from .models import User
+from .crud import get_user_by_username
+
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
+
+def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=30))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+def create_refresh_token(data: dict, expires_delta: Optional[timedelta] = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.utcnow() + (expires_delta or timedelta(days=7))
+    to_encode.update({"exp": expire, "type": "refresh"})
+    return jwt.encode(to_encode, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+def get_current_user(token: str = Depends(oauth2_scheme)) -> User:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+        username: str = payload.get("sub")
+        if username is None:
+            raise credentials_exception
+    except JWTError:
+        raise credentials_exception
+    user = get_user_by_username(username)
+    if user is None:
+        raise credentials_exception
+    return user
+
+def admin_required(current_user: User = Depends(get_current_user)):
+    if not current_user.is_admin:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Admin privileges required")
+    return current_user
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/crud.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/crud.py
+from sqlalchemy.orm import Session
+from typing import Optional, List
+
+from . import models
+
+# Users
+def get_user_by_username(db: Session, username: str) -> Optional[models.User]:
+    return db.query(models.User).filter(models.User.username == username).first()
+
+def create_user(db: Session, username: str, password: str, is_admin: bool = False) -> models.User:
+    user = models.User(username=username, password=password, is_admin=is_admin)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+# Projects
+def get_project(db: Session, project_id: int) -> Optional[models.Project]:
+    return db.query(models.Project).filter(models.Project.id == project_id).first()
+
+def get_project_by_slug(db: Session, slug: str) -> Optional[models.Project]:
+    return db.query(models.Project).filter(models.Project.slug == slug).first()
+
+def get_projects(db: Session) -> List[models.Project]:
+    return db.query(models.Project).all()
+
+def create_project(db: Session, data: dict) -> models.Project:
+    project = models.Project(**data)
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+    return project
+
+def update_project(db: Session, project: models.Project, data: dict) -> models.Project:
+    for key, value in data.items():
+        if value is not None:
+            setattr(project, key, value)
+    db.commit()
+    db.refresh(project)
+    return project
+
+def delete_project(db: Session, project: models.Project):
+    db.delete(project)
+    db.commit()
+
+# Blog
+def get_blog_post(db: Session, post_id: int) -> Optional[models.BlogPost]:
+    return db.query(models.BlogPost).filter(models.BlogPost.id == post_id).first()
+
+def get_blog_post_by_slug(db: Session, slug: str) -> Optional[models.BlogPost]:
+    return db.query(models.BlogPost).filter(models.BlogPost.slug == slug).first()
+
+def get_blog_posts(db: Session) -> List[models.BlogPost]:
+    return db.query(models.BlogPost).all()
+
+def create_blog_post(db: Session, data: dict) -> models.BlogPost:
+    post = models.BlogPost(**data)
+    db.add(post)
+    db.commit()
+    db.refresh(post)
+    return post
+
+def update_blog_post(db: Session, post: models.BlogPost, data: dict) -> models.BlogPost:
+    for key, value in data.items():
+        if value is not None:
+            setattr(post, key, value)
+    db.commit()
+    db.refresh(post)
+    return post
+
+def delete_blog_post(db: Session, post: models.BlogPost):
+    db.delete(post)
+    db.commit()
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/email.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/email.py
+from typing import Any
+import sendgrid
+from sendgrid.helpers.mail import Mail
+
+async def send_email(to: str, subject: str, html_content: str) -> Any:
+    """Stub for SendGrid email - in tests this does nothing."""
+    sg = sendgrid.SendGridAPIClient(api_key="DUMMY")
+    message = Mail(
+        from_email="no-reply@example.com",
+        to_emails=to,
+        subject=subject,
+        html_content=html_content,
+    )
+    # In real life you would await sg.send(message), but keep it simple.
+    return {"status": "sent"}
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/api/auth.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/api/auth.py
+from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.security import OAuth2PasswordRequestForm
+
+from .. import schemas, crud, dependencies, models
+from ..dependencies import create_access_token, create_refresh_token
+
+router = APIRouter(prefix="/auth", tags=["auth"])
+
+# Simple DB dependency (uses global session for demo)
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from ..config import DATABASE_URL
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+@router.post("/login", response_model=schemas.AuthLoginOut)
+def login(form: schemas.AuthLoginIn, db: SessionLocal = Depends(get_db)):
+    user = crud.get_user_by_username(db, form.username)
+    if not user or user.password != form.password:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+    access = create_access_token({"sub": user.username, "is_admin": user.is_admin})
+    refresh = create_refresh_token({"sub": user.username, "is_admin": user.is_admin})
+    return {"access_token": access, "refresh_token": refresh, "token_type": "bearer"}
+
+@router.post("/refresh", response_model=schemas.AuthRefreshOut)
+def refresh(token_in: schemas.AuthRefreshIn):
+    # Decode without verification of type for brevity
+    payload = dependencies.jwt.decode(token_in.refresh_token, dependencies.JWT_SECRET_KEY, algorithms=[dependencies.JWT_ALGORITHM])
+    if payload.get("type") != "refresh":
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid refresh token")
+    new_access = create_access_token({"sub": payload["sub"], "is_admin": payload.get("is_admin", False)})
+    return {"access_token": new_access, "token_type": "bearer"}
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/api/projects.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/api/projects.py
+from fastapi import APIRouter, Depends, HTTPException, status
+from typing import List
+
+from .. import schemas, crud, dependencies, models
+from ..dependencies import get_current_user, admin_required
+
+router = APIRouter(prefix="/projects", tags=["projects"])
+
+def get_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from ..config import DATABASE_URL
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+@router.get("/", response_model=List[schemas.ProjectOut])
+def list_projects(db: Depends(get_db)):
+    return crud.get_projects(db)
+
+@router.get("/{project_id}", response_model=schemas.ProjectOut)
+def get_project(project_id: int, db: Depends(get_db)):
+    proj = crud.get_project(db, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return proj
+
+@router.post("/", response_model=schemas.ProjectOut, dependencies=[Depends(admin_required)])
+def create_project(payload: schemas.ProjectCreateIn, db: Depends(get_db)):
+    return crud.create_project(db, payload.dict())
+
+@router.put("/{project_id}", response_model=schemas.ProjectOut, dependencies=[Depends(admin_required)])
+def replace_project(project_id: int, payload: schemas.ProjectCreateIn, db: Depends(get_db)):
+    proj = crud.get_project(db, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return crud.update_project(db, proj, payload.dict())
+
+@router.patch("/{project_id}", response_model=schemas.ProjectOut, dependencies=[Depends(admin_required)])
+def update_project(project_id: int, payload: schemas.ProjectUpdateIn, db: Depends(get_db)):
+    proj = crud.get_project(db, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return crud.update_project(db, proj, payload.dict())
+
+@router.delete("/{project_id}", dependencies=[Depends(admin_required)])
+def delete_project(project_id: int, db: Depends(get_db)):
+    proj = crud.get_project(db, project_id)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Project not found")
+    crud.delete_project(db, proj)
+    return {"detail": "deleted"}
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/api/blog.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/api/blog.py
+from fastapi import APIRouter, Depends, HTTPException, status
+from typing import List
+
+from .. import schemas, crud, dependencies
+from ..dependencies import admin_required
+
+router = APIRouter(prefix="/blog", tags=["blog"])
+
+def get_db():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from ..config import DATABASE_URL
+    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+    SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+@router.get("/", response_model=List[schemas.BlogPostOut])
+def list_posts(db: Depends(get_db)):
+    return crud.get_blog_posts(db)
+
+@router.get("/{slug}", response_model=schemas.BlogPostOut)
+def get_post(slug: str, db: Depends(get_db)):
+    post = crud.get_blog_post_by_slug(db, slug)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return post
+
+@router.post("/", response_model=schemas.BlogPostOut, dependencies=[Depends(admin_required)])
+def create_post(payload: schemas.BlogPostCreateIn, db: Depends(get_db)):
+    return crud.create_blog_post(db, payload.dict())
+
+@router.put("/{post_id}", response_model=schemas.BlogPostOut, dependencies=[Depends(admin_required)])
+def replace_post(post_id: int, payload: schemas.BlogPostCreateIn, db: Depends(get_db)):
+    post = crud.get_blog_post(db, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return crud.update_blog_post(db, post, payload.dict())
+
+@router.patch("/{post_id}", response_model=schemas.BlogPostOut, dependencies=[Depends(admin_required)])
+def patch_post(post_id: int, payload: schemas.BlogPostUpdateIn, db: Depends(get_db)):
+    post = crud.get_blog_post(db, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return crud.update_blog_post(db, post, payload.dict())
+
+@router.delete("/{post_id}", dependencies=[Depends(admin_required)])
+def delete_post(post_id: int, db: Depends(get_db)):
+    post = crud.get_blog_post(db, post_id)
+    if not post:
+        raise HTTPException(status_code=404, detail="Post not found")
+    crud.delete_blog_post(db, post)
+    return {"detail": "deleted"}
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/app/main.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/app/main.py
+from fastapi import FastAPI
+
+from .config import DATABASE_URL
+from . import models
+from .api import auth, projects, blog
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+def create_app() -> FastAPI:
+    app = FastAPI()
+    app.include_router(auth.router, prefix="/api/v1")
+    app.include_router(projects.router, prefix="/api/v1")
+    app.include_router(blog.router, prefix="/api/v1")
+
+    @app.on_event("startup")
+    def on_startup():
+        models.Base.metadata.create_all(bind=engine)
+        # Create a default admin if none exists
+        db = SessionLocal()
+        from .crud import get_user_by_username, create_user
+        if not get_user_by_username(db, "admin"):
+            create_user(db, "admin", "admin", is_admin=True)
+        db.close()
+
+    return app
+
+app = create_app()
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/tests/conftest.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/tests/conftest.py
+import pytest
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.config import DATABASE_URL
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+# Override DB with in‑memory SQLite for tests
+engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+# Apply the same metadata to the test engine
+from app import models
+models.Base.metadata.create_all(bind=engine)
+
+@pytest.fixture(scope="function")
+def client():
+    # Dependency override
+    def get_test_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+    app.dependency_overrides[app.get_db] = get_test_db  # type: ignore
+    with TestClient(app) as c:
+        yield c
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/tests/test_auth.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/tests/test_auth.py
+def test_login_success(client):
+    response = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin"})
+    assert response.status_code == 200
+    data = response.json()
+    assert "access_token" in data
+    assert "refresh_token" in data
+
+def test_login_failure(client):
+    response = client.post("/api/v1/auth/login", json={"username": "admin", "password": "wrong"})
+    assert response.status_code == 401
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/tests/test_projects.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/tests/test_projects.py
+def get_token(client):
+    resp = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin"})
+    return resp.json()["access_token"]
+
+def test_public_get_projects(client):
+    resp = client.get("/api/v1/projects/")
+    assert resp.status_code == 200
+
+def test_admin_create_project(client):
+    token = get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = {"title": "Demo", "slug": "demo", "description": "Demo project"}
+    resp = client.post("/api/v1/projects/", json=payload, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["title"] == "Demo"
+EOF
+
+# ----------------------------------------------------------------------
+# /workspace/tests/test_blog.py
+# ----------------------------------------------------------------------
+cat <<'EOF' > /workspace/tests/test_blog.py
+def get_token(client):
+    resp = client.post("/api/v1/auth/login", json={"username": "admin", "password": "admin"})
+    return resp.json()["access_token"]
+
+def test_public_get_blog(client):
+    resp = client.get("/api/v1/blog/")
+    assert resp.status_code == 200
+
+def test_admin_create_blog(client):
+    token = get_token(client)
+    headers = {"Authorization": f"Bearer {token}"}
+    payload = {"title": "Post", "slug": "post", "content": "Hello"}
+    resp = client.post("/api/v1/blog/", json=payload, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["slug"] == "post"
+EOF
+
+echo "All files have been created."
